@@ -22,6 +22,7 @@ context.getConfig_ = () => ({
   SHIPPING_THRESHOLD: 200,
   LINE_MESSAGING_TOKEN: "",
   N8N_WEBHOOK_URL: "",
+  PAYMENT_QR_URL: "https://example.test/promptpay-qr.png",
 });
 context.verifyLineIdToken_ = (token) => {
   if (token === "admin-token") return { sub: ADMIN_ID, name: "Admin" };
@@ -280,7 +281,7 @@ assert.equal(writtenOrder.customerId, MANUAL_ID);
 assert.equal(writtenOrder.loyaltyStatus, "EXCLUDED");
 assert.equal(manualUpdated.customerId, MANUAL_ID);
 
-// Notification routing: who gets the old-style summary text alongside the flex card
+// Notification routing: who gets the customer card and who gets the owner card
 let pushCalls = [];
 context.safePushOrderConfirmation_ = (_token, lineUserId, ...rest) => {
   pushCalls.push({ lineUserId, options: rest[rest.length - 1] });
@@ -311,18 +312,22 @@ const runOrderFor = (customerLineUserId) => {
   return pushCalls;
 };
 
-// Regular customer: plain flex card, owner gets flex + summary text
+// Regular customer: customer card with QR, owner gets the owner card
 const customerOrderPushes = runOrderFor(CUSTOMER_ID);
 assert.equal(customerOrderPushes.length, 2);
 assert.equal(customerOrderPushes[0].lineUserId, CUSTOMER_ID);
-assert.equal(customerOrderPushes[0].options.includeSummaryText, false);
+assert.equal(customerOrderPushes[0].options.audience, "customer");
+assert.equal(
+  customerOrderPushes[0].options.paymentQrUrl,
+  "https://example.test/promptpay-qr.png",
+);
 assert.equal(customerOrderPushes[1].lineUserId, ADMIN_ID);
-assert.equal(customerOrderPushes[1].options.includeSummaryText, true);
+assert.equal(customerOrderPushes[1].options.audience, "owner");
 
-// Owner ordering for themselves: one push only, still carrying the summary text
+// Owner ordering for themselves: one push only, as the owner card
 const ownerOrderPushes = runOrderFor(ADMIN_ID);
 assert.equal(ownerOrderPushes.length, 1);
 assert.equal(ownerOrderPushes[0].lineUserId, ADMIN_ID);
-assert.equal(ownerOrderPushes[0].options.includeSummaryText, true);
+assert.equal(ownerOrderPushes[0].options.audience, "owner");
 
 console.log("admin flow tests passed");

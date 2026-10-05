@@ -44,6 +44,9 @@ function getConfig_() {
     LINE_LOGIN_CHANNEL_ID: props.getProperty('LINE_LOGIN_CHANNEL_ID') || '2008727011',
     LINE_MESSAGING_TOKEN: props.getProperty('LINE_MESSAGING_TOKEN') || '',
     N8N_WEBHOOK_URL: props.getProperty('N8N_WEBHOOK_URL') || '',
+    // Static PromptPay QR sent to customers after their order card.
+    // Set the property to an empty string to stop sending it.
+    PAYMENT_QR_URL: props.getProperty('PAYMENT_QR_URL') ?? 'https://zipdam-vert.vercel.app/promptpay-qr.png',
     ADMIN_LINE_USER_ID: adminLineUserIds[0] || '',
     ADMIN_LINE_USER_IDS: adminLineUserIds,
     FIXED_SHIPPING: numberProperty_(props, 'FIXED_SHIPPING', 20),
@@ -665,9 +668,11 @@ function createOrder_(body, identity, options) {
     address,
     phone,
     loyalty,
-    // An admin ordering for themselves gets no separate adminPush, so attach
-    // the summary text here to keep the owner notification complete.
-    { includeSummaryText: isAdminLineUserId_(identity.lineUserId) }
+    // An admin ordering for themselves gets no separate adminPush, so they
+    // receive the owner card here instead of the customer card.
+    isAdminLineUserId_(identity.lineUserId)
+      ? { audience: 'owner', store }
+      : { audience: 'customer', store, paymentQrUrl: config.PAYMENT_QR_URL }
   );
 
   const adminNotificationLineUserId = text_(settings.adminNotificationLineUserId);
@@ -686,7 +691,7 @@ function createOrder_(body, identity, options) {
         address,
         phone,
         loyalty,
-        { includeSummaryText: true }
+        { audience: 'owner', store }
       )
     : { attempted: false, ok: false };
 
@@ -1907,7 +1912,10 @@ function safePushOrderConfirmation_(
   if (!token) return { attempted: false, ok: false, error: 'LINE_MESSAGING_TOKEN is not configured' };
   if (!isRealLineUserId_(lineUserId)) return { attempted: false, ok: false, error: 'Invalid LINE user ID' };
 
-  const settings = Object.assign({ includeSummaryText: false }, options || {});
+  const settings = Object.assign(
+    { audience: 'customer', store: '', paymentQrUrl: '' },
+    options || {}
+  );
 
   try {
     const order = {
@@ -1917,15 +1925,15 @@ function safePushOrderConfirmation_(
       shippingFee,
       grandTotal,
       displayName,
+      store: settings.store,
       address,
       phone,
       loyalty
     };
 
-    const messages = [buildOrderConfirmationFlex_(order)];
-    if (settings.includeSummaryText) {
-      messages.push({ type: 'text', text: buildOrderSummaryText_(order) });
-    }
+    const messages = settings.audience === 'owner'
+      ? [buildOwnerOrderFlex_(order)]
+      : buildCustomerOrderMessages_(order, settings.paymentQrUrl);
 
     const response = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', {
       method: 'post',
@@ -1950,14 +1958,45 @@ function safePushOrderConfirmation_(
   }
 }
 
-function buildOrderSummaryText_(order) {
+function buildCustomerOrderMessages_(order, paymentQrUrl) {
+  const qrUrl = text_(paymentQrUrl);
+  const messages = [buildOrderConfirmationFlex_(order, { showPayment: Boolean(qrUrl) })];
+  if (qrUrl) {
+    messages.push({
+      type: 'image',
+      originalContentUrl: qrUrl,
+      previewImageUrl: qrUrl
+    });
+  }
+  return messages;
+}
+
+// LINE rejects clipboard actions whose text is longer than this.
+const CLIPBOARD_TEXT_LIMIT = 1000;
+
+function buildOrderClipboardText_(order) {
+  const full = buildOrderSummaryText_(order);
+  if (full.length <= CLIPBOARD_TEXT_LIMIT) return full;
+  const compact = buildOrderSummaryText_(order, { compact: true });
+  if (compact.length <= CLIPBOARD_TEXT_LIMIT) return compact;
+  return compact.slice(0, CLIPBOARD_TEXT_LIMIT - 1) + '…';
+}
+
+function buildOrderSummaryText_(order, options) {
+  const compact = Boolean(options && options.compact);
   const items = Array.isArray(order.items) ? order.items : [];
-  const itemText = items.map((item, index) => [
-    `${index + 1}) ${text_(item.Name)}${item.Size ? ' ' + text_(item.Size) : ''}${item.pack ? ` (${item.pack}ชิ้น)` : ''}`,
-    `   จำนวน ${toNumber_(item.qty)} กล่อง`,
-    `   ราคากล่องละ ${formatTHB_(item.unitPrice)}`,
-    `   รวม ${formatTHB_(item.lineTotal)}`
-  ].join('\n')).join('\n\n');
+  const itemTitle = item =>
+    `${text_(item.Name)}${item.Size ? ' ' + text_(item.Size) : ''}${item.pack ? ` (${item.pack}ชิ้น)` : ''}`;
+  const itemText = compact
+    ? items.map((item, index) =>
+        `${index + 1}) ${itemTitle(item)} × ${toNumber_(item.qty)} = ${formatTHB_(item.lineTotal)}`
+      ).join('\n')
+    : items.map((item, index) => [
+        `${index + 1}) ${itemTitle(item)}`,
+        `   จำนวน ${toNumber_(item.qty)} กล่อง`,
+        `   ราคากล่องละ ${formatTHB_(item.unitPrice)}`,
+        `   รวม ${formatTHB_(item.lineTotal)}`
+      ].join('\n')).join('\n\n');
 
   return [
     '🧾 ยืนยันคำสั่งซื้อ ZIPDAM',
@@ -1975,7 +2014,8 @@ function buildOrderSummaryText_(order) {
   ].join('\n');
 }
 
-function buildOrderConfirmationFlex_(order) {
+function buildOrderConfirmationFlex_(order, options) {
+  const showPayment = Boolean(options && options.showPayment);
   const colors = {
     green: '#138A55',
     paleGreen: '#EAF7F0',
@@ -2097,6 +2137,37 @@ function buildOrderConfirmationFlex_(order) {
     summaryFlexRow_('ยอดสุทธิ', order.grandTotal, colors, 'md', true)
   ]);
 
+  if (showPayment) {
+    bodyContents.push({
+      type: 'box',
+      layout: 'vertical',
+      margin: 'lg',
+      paddingAll: 'md',
+      backgroundColor: colors.paleGreen,
+      cornerRadius: 'lg',
+      contents: [
+        {
+          type: 'text',
+          text: `ชำระเงิน ${formatTHB_(order.grandTotal)} ผ่านพร้อมเพย์`,
+          size: 'sm',
+          weight: 'bold',
+          color: colors.deepGreen,
+          align: 'center',
+          wrap: true
+        },
+        {
+          type: 'text',
+          text: 'สแกน QR ในข้อความถัดไป แล้วส่งสลิปในแชทนี้',
+          size: 'xs',
+          color: colors.muted,
+          align: 'center',
+          margin: 'xs',
+          wrap: true
+        }
+      ]
+    });
+  }
+
   if (text_(order.address) || text_(order.phone)) {
     bodyContents.push(
       {
@@ -2181,6 +2252,194 @@ function buildOrderConfirmationFlex_(order) {
         layout: 'vertical',
         paddingAll: 'xl',
         contents: bodyContents
+      }
+    }
+  };
+}
+
+function buildOwnerOrderFlex_(order) {
+  const colors = {
+    green: '#138A55',
+    amber: '#FEF3C7',
+    deepAmber: '#92400E',
+    text: '#111827',
+    muted: '#6B7280',
+    border: '#E5E7EB',
+    white: '#FFFFFF'
+  };
+  const items = Array.isArray(order.items) ? order.items : [];
+  const visibleItems = items.slice(0, 15);
+  const displayName = text_(order.displayName) || 'ลูกค้า';
+  const store = text_(order.store);
+  const phone = text_(order.phone);
+  const address = text_(order.address);
+
+  const bodyContents = [
+    {
+      type: 'text',
+      text: displayName,
+      size: 'lg',
+      weight: 'bold',
+      color: colors.text,
+      wrap: true
+    }
+  ];
+  if (store && store !== displayName) {
+    bodyContents.push({ type: 'text', text: store, size: 'sm', color: colors.muted, wrap: true });
+  }
+  if (phone) {
+    bodyContents.push({ type: 'text', text: `โทร ${phone}`, size: 'sm', color: colors.muted, margin: 'xs' });
+  }
+  if (address) {
+    bodyContents.push({
+      type: 'text',
+      text: address.slice(0, 180),
+      size: 'xs',
+      color: colors.muted,
+      margin: 'xs',
+      wrap: true
+    });
+  }
+
+  bodyContents.push({ type: 'separator', margin: 'lg', color: colors.border });
+  visibleItems.forEach(item => {
+    bodyContents.push({
+      type: 'box',
+      layout: 'horizontal',
+      margin: 'md',
+      contents: [
+        {
+          type: 'text',
+          text: `${text_(item.Name) || 'สินค้า'}${item.Size ? ' ' + text_(item.Size) : ''} × ${toNumber_(item.qty)}`,
+          size: 'sm',
+          color: colors.text,
+          wrap: true,
+          flex: 4
+        },
+        {
+          type: 'text',
+          text: formatTHB_(item.lineTotal),
+          size: 'sm',
+          color: colors.text,
+          align: 'end',
+          flex: 2
+        }
+      ]
+    });
+  });
+  if (items.length > visibleItems.length) {
+    bodyContents.push({
+      type: 'text',
+      text: `และอีก ${items.length - visibleItems.length} รายการ`,
+      size: 'xs',
+      color: colors.muted,
+      margin: 'md'
+    });
+  }
+
+  bodyContents.push(
+    { type: 'separator', margin: 'lg', color: colors.border },
+    {
+      type: 'text',
+      text: `สินค้า ${formatTHB_(order.itemsTotal)} + ส่ง ${formatTHB_(order.shippingFee)}`,
+      size: 'xs',
+      color: colors.muted,
+      margin: 'lg'
+    },
+    {
+      type: 'box',
+      layout: 'horizontal',
+      margin: 'sm',
+      contents: [
+        { type: 'text', text: 'ยอดสุทธิ', size: 'md', weight: 'bold', color: colors.text, flex: 3 },
+        {
+          type: 'text',
+          text: formatTHB_(order.grandTotal),
+          size: 'lg',
+          weight: 'bold',
+          color: colors.green,
+          align: 'end',
+          flex: 2
+        }
+      ]
+    }
+  );
+
+  if (order.loyalty?.eligible) {
+    const loyalty = order.loyalty;
+    bodyContents.push({
+      type: 'text',
+      text: loyalty.rewardEarned
+        ? `ยอดสะสม ${formatTHB_(loyalty.totalSpend)} · ครบยอด ได้ของแถม`
+        : `ยอดสะสม ${formatTHB_(loyalty.totalSpend)} · อีก ${formatTHB_(loyalty.remainingSpend)} ได้ของแถม`,
+      size: 'xs',
+      color: colors.muted,
+      margin: 'md',
+      wrap: true
+    });
+  }
+
+  const footerContents = [
+    {
+      type: 'button',
+      style: 'primary',
+      color: colors.green,
+      height: 'sm',
+      action: {
+        type: 'clipboard',
+        label: 'คัดลอกข้อความ',
+        clipboardText: buildOrderClipboardText_(order)
+      }
+    }
+  ];
+  const telDigits = phone.replace(/\D/g, '');
+  if (telDigits) {
+    footerContents.push({
+      type: 'button',
+      style: 'secondary',
+      height: 'sm',
+      action: { type: 'uri', label: 'โทรหาลูกค้า', uri: `tel:${telDigits}` }
+    });
+  }
+
+  return {
+    type: 'flex',
+    altText: `ออเดอร์ใหม่ ${text_(order.orderId)} ${displayName} ${formatTHB_(order.grandTotal)}`.slice(0, 400),
+    contents: {
+      type: 'bubble',
+      size: 'mega',
+      styles: {
+        header: { backgroundColor: colors.amber },
+        body: { backgroundColor: colors.white },
+        footer: { backgroundColor: colors.white }
+      },
+      header: {
+        type: 'box',
+        layout: 'vertical',
+        paddingAll: 'lg',
+        contents: [
+          {
+            type: 'text',
+            text: `ออเดอร์ใหม่ · ${text_(order.orderId)}`,
+            size: 'sm',
+            weight: 'bold',
+            color: colors.deepAmber,
+            align: 'center'
+          }
+        ]
+      },
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        paddingAll: 'xl',
+        contents: bodyContents
+      },
+      footer: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: 'lg',
+        contents: footerContents
       }
     }
   };
