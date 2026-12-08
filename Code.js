@@ -814,7 +814,7 @@ function readStores_() {
       const value = header => map[header] ? row[map[header] - 1] : '';
       let alias = null;
       try { alias = text_(value('Aliases (regex)')) ? new RegExp(text_(value('Aliases (regex)')), 'i') : null; } catch (_) {}
-      return { storeId: text_(value('StoreID')), name: text_(value('Name')), zone: text_(value('Zone')), alias };
+      return { storeId: text_(value('StoreID')), name: text_(value('Name')), zone: text_(value('Zone')), hidden: !!text_(value('ซ่อนในแอป')), alias };
     })
     .filter(store => store.storeId && store.name);
 }
@@ -859,7 +859,7 @@ function handleAdminDirectory_(body) {
   });
   return {
     ok: true,
-    stores: stores.map(({ storeId, name, zone }) => ({ storeId, name, zone })),
+    stores: stores.map(({ storeId, name, zone, hidden }) => ({ storeId, name, zone, hidden })),
     customers
   };
 }
