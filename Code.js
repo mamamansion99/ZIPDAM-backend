@@ -17,7 +17,8 @@
  *   POST {action:"frequent_get", idToken, lineUserId?, limit}
  *   POST {action:"admin_status", idToken, lineUserId}
  *   POST {action:"admin_customers_search", idToken, lineUserId, query}
- *   POST {action:"admin_customer_create", idToken, lineUserId, displayName, store, area, phone, address}
+ *   POST {action:"admin_directory", idToken, lineUserId}  → ร้านทั้งหมด (แท็บ Store) + ลูกค้าทุกคนพร้อม storeId สำหรับเลือก ซอย → ร้าน → คน
+ *   POST {action:"admin_customer_create", idToken, lineUserId, displayName, store, area, phone, address, storeId?}
  *   POST {action:"admin_order", idToken, lineUserId, selectedCustomerId, cart:[...]}
  */
 
@@ -120,6 +121,7 @@ function doPost(e) {
       case 'frequent_get': return json_(handleFrequentGet_(body));
       case 'admin_status': return json_(handleAdminStatus_(body));
       case 'admin_customers_search': return json_(handleAdminCustomersSearch_(body));
+      case 'admin_directory': return json_(handleAdminDirectory_(body));
       case 'admin_customer_create': return json_(handleAdminCustomerCreate_(body));
       case 'admin_order': return json_(handleAdminOrder_(body));
       default: return json_({ ok: false, error: 'Unknown POST action.' });
@@ -799,6 +801,69 @@ function handleAdminCustomersSearch_(body) {
   return { ok: true, customers };
 }
 
+// ชื่อร้านแบบตัดคำว่า "ร้าน" ช่องว่าง และเครื่องหมาย เพื่อเทียบกับคอลัมน์ Aliases (regex) ของแท็บ Store
+function normaliseStoreText_(value) {
+  return text_(value).toLowerCase().replace(/ร้าน/g, '').replace(/[\s\-_.,'"()]+/g, '');
+}
+
+function readStores_() {
+  const { sheet, map } = assertHeaders_('Store', ['StoreID', 'Name']);
+  if (sheet.getLastRow() < 2) return [];
+  return sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues()
+    .map(row => {
+      const value = header => map[header] ? row[map[header] - 1] : '';
+      let alias = null;
+      try { alias = text_(value('Aliases (regex)')) ? new RegExp(text_(value('Aliases (regex)')), 'i') : null; } catch (_) {}
+      return { storeId: text_(value('StoreID')), name: text_(value('Name')), zone: text_(value('Zone')), alias };
+    })
+    .filter(store => store.storeId && store.name);
+}
+
+function matchStoreId_(stores, storeText) {
+  const norm = normaliseStoreText_(storeText);
+  if (!norm) return '';
+  const exact = stores.find(store => normaliseStoreText_(store.name) === norm);
+  if (exact) return exact.storeId;
+  const byAlias = stores.find(store => store.alias && store.alias.test(norm));
+  return byAlias ? byAlias.storeId : '';
+}
+
+function handleAdminDirectory_(body) {
+  requireAdmin_(body);
+  const stores = readStores_();
+  const { sheet, map } = assertHeaders_('Customer', ['lineUserId', 'customerId']);
+  const rows = sheet.getLastRow() < 2 ? [] :
+    sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
+  const customers = [];
+  rows.forEach(row => {
+    const value = header => map[header] ? row[map[header] - 1] : '';
+    const storedLineUserId = text_(value('lineUserId'));
+    const customerId = text_(value('customerId')) || storedLineUserId;
+    const isLinked = isRealLineUserId_(storedLineUserId);
+    if (!isLinked && !isManualCustomerId_(customerId)) return;
+    if (text_(value('status')).toUpperCase() === 'INACTIVE') return;
+    const store = text_(value('store'));
+    customers.push({
+      lineUserId: isLinked ? storedLineUserId : '',
+      customerId: isLinked ? storedLineUserId : customerId,
+      displayName: text_(value('displayName') || value('name')) || (isLinked ? 'LINE customer' : 'Manual customer'),
+      store,
+      storeId: text_(value('storeId')) || matchStoreId_(stores, store),
+      area: text_(value('area')),
+      phone: normalisePhone_(value('phone')),
+      defaultAddress: text_(value('defaultAddress')),
+      type: text_(value('type')) || (isLinked ? 'LINE' : 'MANUAL'),
+      status: text_(value('status')) || 'ACTIVE',
+      lastSeenAt: text_(value('lastSeenAt'))
+    });
+  });
+  return {
+    ok: true,
+    stores: stores.map(({ storeId, name, zone }) => ({ storeId, name, zone })),
+    customers
+  };
+}
+
 function handleAdminCustomerCreate_(body) {
   requireAdmin_(body);
 
@@ -807,6 +872,7 @@ function handleAdminCustomerCreate_(body) {
   const area = text_(body.area || body.soi);
   const phone = normalisePhone_(body.phone);
   const defaultAddress = text_(body.address || body.defaultAddress);
+  const storeId = text_(body.storeId);
 
   assert_(displayName, 'Customer name is required');
   assert_(store, 'Store is required');
@@ -822,7 +888,7 @@ function handleAdminCustomerCreate_(body) {
     displayName,
     type: 'MANUAL',
     store,
-    storeId: '',
+    storeId,
     area,
     phone,
     defaultAddress,
@@ -841,6 +907,7 @@ function handleAdminCustomerCreate_(body) {
       customerId,
       displayName,
       store,
+      storeId,
       area,
       phone,
       defaultAddress,
