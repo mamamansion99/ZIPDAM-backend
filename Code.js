@@ -124,6 +124,7 @@ function doPost(e) {
       case 'admin_directory': return json_(handleAdminDirectory_(body));
       case 'admin_customer_create': return json_(handleAdminCustomerCreate_(body));
       case 'admin_order': return json_(handleAdminOrder_(body));
+      case 'admin_store_prices': return json_(handleAdminStorePrices_(body));
       default: return json_({ ok: false, error: 'Unknown POST action.' });
     }
   } catch (err) {
@@ -599,7 +600,9 @@ function createOrder_(body, identity, options) {
     assert_(quantity > 0, 'qty must be > 0');
 
     const product = resolveProduct_(item, productIndex);
-    const unitPrice = product.finalPrice;
+    // Admin orders (shops/hotels ordering by chat) may carry a negotiated price.
+    const overridePrice = settings.orderMode === 'ADMIN' ? toNumber_(item.unitPrice) : 0;
+    const unitPrice = overridePrice > 0 ? overridePrice : product.finalPrice;
     assert_(unitPrice > 0, `Product price is unavailable: ${product.SKU || product.Name}`);
     const lineTotal = Math.round(unitPrice * quantity);
     const totalCost = Math.round(product.unitCost * quantity * 100) / 100;
@@ -951,6 +954,44 @@ function handleAdminOrder_(body) {
     orderMode: 'ADMIN',
     adminNotificationLineUserId: adminIdentity.lineUserId
   });
+}
+
+/**
+ * Last unit price each SKU was sold at to this customer or shop, so the admin
+ * cart can prefill negotiated prices. Rows are appended in time order, so the
+ * last matching OrderItems row per SKU wins.
+ */
+function handleAdminStorePrices_(body) {
+  requireAdmin_(body);
+  const customerId = text_(body.selectedCustomerId);
+  const storeNorm = normaliseStoreText_(body.store);
+  if (!customerId && !storeNorm) return { ok: true, prices: {} };
+
+  const orders = assertHeaders_('Orders', ['OrderID', 'customerId', 'store', 'status']);
+  const orderRows = orders.sheet.getLastRow() < 2 ? [] :
+    orders.sheet.getRange(2, 1, orders.sheet.getLastRow() - 1, orders.sheet.getLastColumn()).getValues();
+  const orderIds = {};
+  orderRows.forEach(row => {
+    const value = header => row[orders.map[header] - 1];
+    if (isCancelledStatus_(value('status'))) return;
+    const sameCustomer = customerId && text_(value('customerId')) === customerId;
+    const sameStore = storeNorm && normaliseStoreText_(value('store')) === storeNorm;
+    if (sameCustomer || sameStore) orderIds[text_(value('OrderID'))] = true;
+  });
+
+  const prices = {};
+  if (!Object.keys(orderIds).length) return { ok: true, prices };
+  const items = assertHeaders_('OrderItems', ['OrderID', 'SKU', 'unitPrice']);
+  const itemRows = items.sheet.getLastRow() < 2 ? [] :
+    items.sheet.getRange(2, 1, items.sheet.getLastRow() - 1, items.sheet.getLastColumn()).getValues();
+  itemRows.forEach(row => {
+    const orderId = text_(row[items.map.OrderID - 1]);
+    if (!orderIds[orderId]) return;
+    const sku = text_(row[items.map.SKU - 1]);
+    const unitPrice = toNumber_(row[items.map.unitPrice - 1]);
+    if (sku && unitPrice > 0) prices[sku] = { unitPrice, orderId };
+  });
+  return { ok: true, prices };
 }
 
 function appendOrder_(order) {

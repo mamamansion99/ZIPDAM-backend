@@ -330,4 +330,81 @@ assert.equal(ownerOrderPushes.length, 1);
 assert.equal(ownerOrderPushes[0].lineUserId, ADMIN_ID);
 assert.equal(ownerOrderPushes[0].options.audience, "owner");
 
+// Negotiated price: admin orders use the cart's unitPrice, self orders ignore it
+context.safePushOrderConfirmation_ = () => ({ attempted: false, ok: false });
+context.safeApplyLoyaltyAfterOrder_ = () => ({ eligible: false });
+const runPricedOrder = (orderMode) => {
+  vm.runInContext(
+    `createOrder_(
+      { cart: [{ SKU: "SKU-1", qty: 12, unitPrice: 85 }] },
+      {
+        lineUserId: "${CUSTOMER_ID}",
+        customerId: "${CUSTOMER_ID}",
+        displayName: "Customer",
+        tokenVerified: true,
+        tokenError: "",
+        isGuest: false
+      },
+      { createdByLineUserId: "${ADMIN_ID}", orderMode: "${orderMode}" }
+    )`,
+    context,
+  );
+  return { order: writtenOrder, items: writtenItems };
+};
+const adminPriced = runPricedOrder("ADMIN");
+assert.equal(adminPriced.items[0].unitPrice, 85);
+assert.equal(adminPriced.items[0].lineTotal, 1020);
+assert.equal(adminPriced.items[0].Profit, 1020 - 120 * 12);
+assert.equal(adminPriced.order.itemsTotal, 1020);
+const selfPriced = runPricedOrder("SELF");
+assert.equal(selfPriced.items[0].unitPrice, 200);
+
+// Last price per shop
+const fakeSheet = (rows) => ({
+  getLastRow: () => rows.length,
+  getLastColumn: () => rows[0].length,
+  getRange: (r, c, n) => ({ getValues: () => rows.slice(r - 1, r - 1 + n) }),
+});
+const sheets = {
+  Orders: [
+    ["OrderID", "customerId", "store", "status"],
+    ["OD1", "MANUAL-0009", "ร้าน Purple Drug", "CONFIRMED"],
+    ["OD2", "MANUAL-0010", "Purple drug", "CONFIRMED"],
+    ["OD3", "MANUAL-0009", "Purple Drug", "CANCELLED"],
+    ["OD4", "OTHER", "Other shop", "CONFIRMED"],
+  ],
+  OrderItems: [
+    ["OrderID", "SKU", "unitPrice"],
+    ["OD1", "OK003", 90],
+    ["OD2", "OK003", 85],
+    ["OD3", "OK003", 10],
+    ["OD4", "OK003", 999],
+    ["OD1", "XL", 120],
+  ],
+};
+context.assertHeaders_ = (name) => {
+  const rows = sheets[name];
+  const map = {};
+  rows[0].forEach((header, index) => (map[header] = index + 1));
+  return { sheet: fakeSheet(rows), map };
+};
+const storePrices = context.handleAdminStorePrices_({
+  idToken: "admin-token",
+  lineUserId: ADMIN_ID,
+  selectedCustomerId: "MANUAL-0009",
+  store: "Purple Drug",
+});
+assert.equal(storePrices.prices.OK003.unitPrice, 85);
+assert.equal(storePrices.prices.OK003.orderId, "OD2");
+assert.equal(storePrices.prices.XL.unitPrice, 120);
+assert.throws(
+  () =>
+    context.handleAdminStorePrices_({
+      idToken: "other-token",
+      lineUserId: OTHER_ID,
+      store: "Purple Drug",
+    }),
+  /Admin access required/,
+);
+
 console.log("admin flow tests passed");
