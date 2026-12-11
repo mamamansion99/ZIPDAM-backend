@@ -879,8 +879,9 @@ function handleAdminCustomerCreate_(body) {
 
   assert_(displayName, 'Customer name is required');
   assert_(store, 'Store is required');
-  assert_(area, 'Area is required');
-  assert_(phone, 'Phone is required');
+  // Area and phone are optional: shops picked from the Store tab (hotels, pharmacies)
+  // may have no zone, and the app marks phone as optional there. The app still
+  // asks for both when the admin adds a customer from scratch.
 
   const customerId = getNextManualCustomerId_();
   const now = nowIso_();
